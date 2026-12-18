@@ -1,5 +1,5 @@
 ---
-- name: Update Red Hat Satellite Server with satellite-maintain
+- name: Update Red Hat Satellite 6.19 and older with satellite-maintain
   hosts: "{{ vm_name | default('sat.bk.lab') }}"
   gather_facts: true
   become: true

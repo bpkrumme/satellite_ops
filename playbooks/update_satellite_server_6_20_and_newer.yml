@@ -1,0 +1,130 @@
+---
+# Update a connected Satellite 6.20 Server per Red Hat docs:
+# https://docs.redhat.com/en/documentation/red_hat_satellite/6.20/upgrade-proc_update_your_project_server
+#
+# Variables:
+#   vm_name                  - target host (default: sat.bk.lab)
+#   satellite_update_action  - check (default) or run
+- name: Update Red Hat Satellite 6.20 and newer with satellitectl
+  hosts: "{{ vm_name | default('sat.bk.lab') }}"
+  gather_facts: true
+  become: true
+
+  tasks:
+    - name: Confirm satellitectl is installed
+      ansible.builtin.command: rpm -q satellitectl
+      register: satellitectl_rpm
+      changed_when: false
+      failed_when: satellitectl_rpm.rc != 0
+
+    - name: Run satellitectl health check
+      ansible.builtin.command: satellitectl health
+      register: satellitectl_health_before
+      changed_when: false
+      failed_when: false
+      when: (satellite_update_action | default('check')) in ['check', 'run']
+
+    - name: Record pre-update health status
+      ansible.builtin.set_fact:
+        satellite_health_ok_before: "{{ satellitectl_health_before.rc == 0 }}"
+      when: satellitectl_health_before is not skipped
+
+    - name: Show pre-update health check results
+      ansible.builtin.debug:
+        msg: "{{ satellitectl_health_before.stdout_lines | default([]) }}"
+      when: satellitectl_health_before is not skipped
+
+    - name: Fail when pre-update health check reports errors
+      ansible.builtin.fail:
+        msg: >-
+          satellitectl health reported errors (rc={{ satellitectl_health_before.rc }}).
+          Review the health output and remediate before updating.
+      when:
+        - (satellite_update_action | default('check')) == 'run'
+        - (satellite_update_require_healthy | default(true)) | bool
+        - satellitectl_health_before is not skipped
+        - satellitectl_health_before.rc != 0
+
+    - name: Check for pending satellitectl package updates
+      ansible.builtin.command: dnf check-update -q satellitectl
+      register: satellitectl_pending
+      changed_when: false
+      failed_when: satellitectl_pending.rc not in [0, 100]
+      when: (satellite_update_action | default('check')) in ['check', 'run']
+
+    - name: Record whether satellitectl package updates are available
+      ansible.builtin.set_fact:
+        satellitectl_updates_available: "{{ satellitectl_pending.rc == 100 }}"
+      when: satellitectl_pending is not skipped
+
+    - name: Upgrade the satellitectl package
+      ansible.builtin.command: dnf upgrade -y satellitectl
+      register: satellitectl_upgrade
+      when: (satellite_update_action | default('check')) == 'run'
+
+    - name: Pull updated Satellite container images
+      ansible.builtin.command: satellitectl pull-images
+      register: satellitectl_pull
+      async: 7200
+      poll: 60
+      when: (satellite_update_action | default('check')) == 'run'
+
+    - name: Stop Satellite services
+      ansible.builtin.systemd:
+        name: foreman.target
+        state: stopped
+      when: (satellite_update_action | default('check')) == 'run'
+
+    - name: Re-deploy Satellite Server to apply updates
+      ansible.builtin.command: satellitectl deploy
+      register: satellitectl_deploy
+      async: 7200
+      poll: 60
+      when: (satellite_update_action | default('check')) == 'run'
+
+    - name: Record whether the update deploy completed
+      ansible.builtin.set_fact:
+        satellite_updates_applied: >-
+          {{ satellitectl_deploy.finished == 1 and satellitectl_deploy.rc == 0 }}
+      when: satellitectl_deploy is not skipped
+
+    - name: Show deploy results
+      ansible.builtin.debug:
+        msg: "{{ satellitectl_deploy.stdout_lines | default([]) }}"
+      when: satellitectl_deploy is not skipped
+
+    - name: Run satellitectl health check after update
+      ansible.builtin.command: satellitectl health
+      register: satellitectl_health_after
+      changed_when: false
+      failed_when: false
+      when: (satellite_update_action | default('check')) == 'run'
+
+    - name: Record post-update health status
+      ansible.builtin.set_fact:
+        satellite_health_ok_after: "{{ satellitectl_health_after.rc == 0 }}"
+      when: satellitectl_health_after is not skipped
+
+    - name: Show post-update health check results
+      ansible.builtin.debug:
+        msg: "{{ satellitectl_health_after.stdout_lines | default([]) }}"
+      when: satellitectl_health_after is not skipped
+
+    - name: Fail when post-update health check reports errors
+      ansible.builtin.fail:
+        msg: >-
+          satellitectl health reported errors after update
+          (rc={{ satellitectl_health_after.rc }}). Review the health output.
+      when:
+        - satellitectl_health_after is not skipped
+        - satellitectl_health_after.rc != 0
+
+    - name: Report Satellite 6.20 update status
+      ansible.builtin.debug:
+        msg:
+          satellitectl_package: "{{ satellitectl_rpm.stdout | default('') }}"
+          satellitectl_updates_available: "{{ satellitectl_updates_available | default(false) }}"
+          health_ok_before: "{{ satellite_health_ok_before | default(false) }}"
+          updates_applied: "{{ satellite_updates_applied | default(false) }}"
+          health_ok_after: "{{ satellite_health_ok_after | default('n/a') }}"
+          action: "{{ satellite_update_action | default('check') }}"
